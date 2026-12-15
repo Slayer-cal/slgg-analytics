@@ -1,0 +1,59 @@
+import { DurableObject } from "cloudflare:workers";
+const origins = new Set(["https://slgg.kr","https://www.slgg.kr"]);
+const day = (t) => new Date(t + 32400000).toISOString().slice(0,10);
+const json = (data,status=200) => Response.json(data,{status,headers:{"Cache-Control":"no-store"}});
+export class Analytics extends DurableObject {
+ constructor(ctx,env) {
+  super(ctx,env); this.sql=ctx.storage.sql;
+  this.sql.exec("CREATE TABLE IF NOT EXISTS active (id TEXT PRIMARY KEY, seen INTEGER NOT NULL)");
+  this.sql.exec("CREATE INDEX IF NOT EXISTS active_seen ON active(seen)");
+  this.sql.exec("CREATE TABLE IF NOT EXISTS visits (day TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(day,id))");
+  this.sql.exec("CREATE TABLE IF NOT EXISTS daily (day TEXT PRIMARY KEY, visitors INTEGER NOT NULL DEFAULT 0)");
+ }
+ async fetch(req) {
+  const now=Date.now(), today=day(now);
+  if(req.method==="POST"){
+   const {id}=await req.json();
+   this.ctx.storage.transactionSync(()=>{
+    const old=this.sql.exec("SELECT seen FROM active WHERE id=?",id).toArray()[0];
+    if(!old || now-old.seen>=45000 || day(old.seen)!==today){
+     this.sql.exec("INSERT INTO active VALUES (?,?) ON CONFLICT(id) DO UPDATE SET seen=excluded.seen",id,now);
+     this.sql.exec("INSERT OR IGNORE INTO visits VALUES (?,?)",today,id);
+     if(this.sql.exec("SELECT changes() AS n").one().n===1){
+      this.sql.exec("INSERT INTO daily VALUES (?,1) ON CONFLICT(day) DO UPDATE SET visitors=visitors+1",today);
+     }
+    }
+    this.sql.exec("DELETE FROM active WHERE seen<?",now-180000);
+    this.sql.exec("DELETE FROM visits WHERE day<?",today);
+   });
+  }
+  const online=this.sql.exec("SELECT COUNT(*) AS n FROM active WHERE seen>=?",now-180000).one().n;
+  const visitors=this.sql.exec("SELECT visitors FROM daily WHERE day=?",today).toArray()[0]?.visitors??0;
+  return json({online,todayVisitors:visitors,date:today,asOf:new Date(now).toISOString(),activeWindowSeconds:180});
+ }
+}
+export default {
+ async fetch(req,env){
+  const path=new URL(req.url).pathname, origin=req.headers.get("Origin");
+  if(path==="/health" && req.method==="GET") return json({ok:true,service:"slgg-analytics"});
+  if(path!=="/v1/presence" && path!=="/v1/stats") return json({error:"not_found"},404);
+  if(origin && !origins.has(origin)) return json({error:"origin_denied"},403);
+  const cors={"Access-Control-Allow-Origin":origin||"https://slgg.kr","Access-Control-Allow-Methods":"GET, POST, OPTIONS","Access-Control-Allow-Headers":"Content-Type","Vary":"Origin"};
+  const wrap=r=>{const h=new Headers(r.headers);for(const [k,v] of Object.entries(cors))h.set(k,v);return new Response(r.body,{status:r.status,headers:h});};
+  if(req.method==="OPTIONS")return new Response(null,{status:204,headers:cors});
+  try {
+   if(path==="/v1/presence" && req.method==="POST"){
+    if(!origins.has(origin))return wrap(json({error:"origin_required"},403));
+    const reader=req.body?.getReader(); if(!reader)return wrap(json({error:"invalid_body"},400));
+    let size=0, parts=[]; while(true){const {done,value}=await reader.read();if(done)break;size+=value.length;if(size>256){await reader.cancel();return wrap(json({error:"body_too_large"},413));}parts.push(value);}
+    const bytes=new Uint8Array(size);let offset=0;for(const part of parts){bytes.set(part,offset);offset+=part.length;}
+    let payload;try{payload=JSON.parse(new TextDecoder().decode(bytes));}catch{return wrap(json({error:"invalid_json"},400));}
+    if(typeof payload?.id!=="string"||!/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(payload.id))return wrap(json({error:"invalid_id"},400));
+    const id=payload.id.toLowerCase();
+    return wrap(await env.ANALYTICS.getByName("production").fetch("https://internal/presence",{method:"POST",body:JSON.stringify({id})}));
+   }
+   if(path==="/v1/stats" && req.method==="GET")return wrap(await env.ANALYTICS.getByName("production").fetch("https://internal/stats"));
+   return wrap(json({error:"method_not_allowed"},405));
+  }catch{return wrap(json({error:"unavailable"},503));}
+ }
+};
