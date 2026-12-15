@@ -40,16 +40,17 @@ export class Analytics extends DurableObject {
 }
 export default {
  async fetch(req,env){
-  const path=new URL(req.url).pathname, origin=req.headers.get("Origin");
+  const rawPath=new URL(req.url).pathname, test=rawPath.startsWith("/v1/test/"), path=test?rawPath.replace("/v1/test/","/v1/"):rawPath, origin=req.headers.get("Origin");
+  const allowed=test?new Set([...origins,"https://slayer-cal.github.io"]):origins;
   if(path==="/health" && req.method==="GET") return json({ok:true,service:"slgg-analytics"});
   if(path!=="/v1/presence" && path!=="/v1/stats") return json({error:"not_found"},404);
-  if(origin && !origins.has(origin)) return json({error:"origin_denied"},403);
+  if(origin && !allowed.has(origin)) return json({error:"origin_denied"},403);
   const cors={"Access-Control-Allow-Origin":origin||"https://slgg.kr","Access-Control-Allow-Methods":"GET, POST, OPTIONS","Access-Control-Allow-Headers":"Content-Type","Vary":"Origin"};
   const wrap=r=>{const h=new Headers(r.headers);for(const [k,v] of Object.entries(cors))h.set(k,v);return new Response(r.body,{status:r.status,headers:h});};
   if(req.method==="OPTIONS")return new Response(null,{status:204,headers:cors});
   try {
    if(path==="/v1/presence" && req.method==="POST"){
-    if(!origins.has(origin))return wrap(json({error:"origin_required"},403));
+    if(!allowed.has(origin))return wrap(json({error:"origin_required"},403));
     const reader=req.body?.getReader(); if(!reader)return wrap(json({error:"invalid_body"},400));
     let size=0, parts=[]; while(true){const {done,value}=await reader.read();if(done)break;size+=value.length;if(size>256){await reader.cancel();return wrap(json({error:"body_too_large"},413));}parts.push(value);}
     const bytes=new Uint8Array(size);let offset=0;for(const part of parts){bytes.set(part,offset);offset+=part.length;}
@@ -59,9 +60,9 @@ export default {
     if(req.headers.get("Sec-Fetch-Site")==="none")return wrap(json({error:"invalid_context"},403));
     const ip=req.headers.get("CF-Connecting-IP")||"unknown";
     const rateKey=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(day(Date.now())+"|"+ip))),b=>b.toString(16).padStart(2,"0")).join("");
-    return wrap(await env.ANALYTICS.getByName("production").fetch("https://internal/presence",{method:"POST",body:JSON.stringify({id,rateKey})}));
+    return wrap(await env.ANALYTICS.getByName(test?"test":"production").fetch("https://internal/presence",{method:"POST",body:JSON.stringify({id,rateKey})}));
    }
-   if(path==="/v1/stats" && req.method==="GET")return wrap(await env.ANALYTICS.getByName("production").fetch("https://internal/stats"));
+   if(path==="/v1/stats" && req.method==="GET")return wrap(await env.ANALYTICS.getByName(test?"test":"production").fetch("https://internal/stats"));
    return wrap(json({error:"method_not_allowed"},405));
   }catch{return wrap(json({error:"unavailable"},503));}
  }
