@@ -9,10 +9,14 @@ export class Analytics extends DurableObject {
   this.sql.exec("CREATE INDEX IF NOT EXISTS active_seen ON active(seen)");
   this.sql.exec("CREATE TABLE IF NOT EXISTS visits (day TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(day,id))");
   this.sql.exec("CREATE TABLE IF NOT EXISTS daily (day TEXT PRIMARY KEY, visitors INTEGER NOT NULL DEFAULT 0)");
+this.sql.exec("CREATE TABLE IF NOT EXISTS hourly (hour TEXT PRIMARY KEY, visitors INTEGER NOT NULL DEFAULT 0, peak INTEGER NOT NULL DEFAULT 0)");
+this.sql.exec("CREATE TABLE IF NOT EXISTS hourly_seen (hour TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(hour,id))");
+this.sql.exec("CREATE TABLE IF NOT EXISTS analytics_meta (k TEXT PRIMARY KEY,v TEXT NOT NULL)");
+this.sql.exec("INSERT OR IGNORE INTO analytics_meta VALUES ('hourly_start',?)",new Date().toISOString());
  }
  async fetch(req) {
   const now=Date.now(), today=day(now);
-  if(new URL(req.url).pathname==="/history"){const history=this.sql.exec("SELECT day,visitors FROM daily ORDER BY day DESC LIMIT 30").toArray();const total=this.sql.exec("SELECT COALESCE(SUM(visitors),0) AS n FROM daily").one().n;const online=this.sql.exec("SELECT COUNT(*) AS n FROM active WHERE seen>=?",now-180000).one().n;return json({ok:true,online,todayVisitors:history.find(x=>x.day===today)?.visitors??0,date:today,total,history,asOf:new Date(now).toISOString()});}
+  if(new URL(req.url).pathname==="/history"){const history=this.sql.exec("SELECT day,visitors FROM daily ORDER BY day DESC LIMIT 30").toArray();const total=this.sql.exec("SELECT COALESCE(SUM(visitors),0) AS n FROM daily").one().n;const online=this.sql.exec("SELECT COUNT(*) AS n FROM active WHERE seen>=?",now-180000).one().n;const hourly=this.sql.exec("SELECT hour,visitors,peak FROM hourly ORDER BY hour DESC LIMIT 2160").toArray();const hourlyStart=this.sql.exec("SELECT v FROM analytics_meta WHERE k='hourly_start'").one().v;return json({ok:true,hourly,hourlyStart,online,todayVisitors:history.find(x=>x.day===today)?.visitors??0,date:today,total,history,asOf:new Date(now).toISOString()});}
   if(req.method==="POST"){
    const {id,rateKey}=await req.json();
    this.sql.exec("CREATE TABLE IF NOT EXISTS rate (k TEXT PRIMARY KEY, bucket INTEGER NOT NULL, n INTEGER NOT NULL)");
@@ -31,6 +35,13 @@ export class Analytics extends DurableObject {
     }
     this.sql.exec("DELETE FROM active WHERE seen<?",now-180000);
     this.sql.exec("DELETE FROM visits WHERE day<?",today);
+const hour=new Date(now+32400000).toISOString().slice(0,13);
+this.sql.exec("INSERT OR IGNORE INTO hourly_seen VALUES (?,?)",hour,id);
+if(this.sql.exec("SELECT changes() AS n").one().n===1)this.sql.exec("INSERT INTO hourly(hour,visitors) VALUES (?,1) ON CONFLICT(hour) DO UPDATE SET visitors=visitors+1",hour);
+const concurrent=this.sql.exec("SELECT COUNT(*) AS n FROM active WHERE seen>=?",now-180000).one().n;
+this.sql.exec("UPDATE hourly SET peak=MAX(peak,?) WHERE hour=?",concurrent,hour);
+this.sql.exec("DELETE FROM hourly_seen WHERE hour<?",hour);
+this.sql.exec("DELETE FROM hourly WHERE hour<?",new Date(now+32400000-90*86400000).toISOString().slice(0,13));
    });
   }
   const online=this.sql.exec("SELECT COUNT(*) AS n FROM active WHERE seen>=?",now-180000).one().n;
